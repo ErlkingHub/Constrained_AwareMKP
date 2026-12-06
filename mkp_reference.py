@@ -17,7 +17,7 @@ from mkp_artifacts import instance_sha, sha256_file
 from mkp_config import resolve_path
 
 
-def milp_reference(inst, time_limit=10.0, mip_rel_gap=1e-9, cache_dir="cache", log=print):
+def milp_reference(inst, time_limit=10.0, mip_rel_gap=1e-9, cache_dir="cache", log=print, *, cache_only=False):
     """Return obj/optimal/bound/solution arrays and cache provenance for one batch."""
     if time_limit <= 0 or mip_rel_gap < 0:
         raise ValueError("MILP reference needs a positive time limit and nonnegative gap")
@@ -38,6 +38,8 @@ def milp_reference(inst, time_limit=10.0, mip_rel_gap=1e-9, cache_dir="cache", l
         except (KeyError, ValueError, OSError) as exc:
             raise RuntimeError(f"Invalid MILP reference cache {path}: {exc}") from exc
         log(f"[ref] loaded {inst.B} MILP references from {path}")
+    elif cache_only:
+        raise FileNotFoundError(f"Missing frozen T9 validation reference: {path}")
     else:
         objectives, optimal, bounds, solutions, statuses = [], [], [], [], []
         log(f"[ref] solving {inst.B} synthetic MILPs, time limit {time_limit}s per instance")

@@ -34,7 +34,7 @@ def theta_tables(traces):
     return variance,[dict(arm=a,field=f,phase=p,transitions=len(v),mean_absolute_delta=float(np.mean(v))) for (a,f,p),v in changes.items()]
 
 
-def evaluation_report(dest,rows,traces,baselines,records,history):
+def evaluation_report(dest,rows,traces,baselines,records,history,*,learned='T9-A',controls=('K*','A','L_v6')):
     canonical={instance_key(r[0]):r[0] for r in records};arms={r['arm'] for r in rows};seen=set()
     for arm in arms:
         actual={instance_key(r) for r in rows if r['arm']==arm}
@@ -47,15 +47,17 @@ def evaluation_report(dest,rows,traces,baselines,records,history):
     quoted=[{**r,'arm':'L_v6'} for r in history if r['arm']=='L' and instance_key(r) in canonical]
     outcomes=rows+baselines+quoted
     write_csv(dest/'per_instance.csv',outcomes);write_csv(dest/'summary.csv',summarize(outcomes))
-    comparisons=[('T9-A',c) for c in ('K*','A','L_v6') if 'T9-A' in arms]
+    comparisons=[(learned,c) for c in controls if learned in arms]
     raw,stats=paired(outcomes,comparisons);write_csv(dest/'paired_per_instance.csv',raw);write_csv(dest/'paired_summary.csv',stats)
-    expected={(r['arm'],str(r['id'])):r['steps'] for r in rows if r['dataset']=='chu' and r['arm']=='T9-A'}
+    expected={(r['arm'],str(r['id'])):r['steps'] for r in rows if r['dataset']=='chu' and r['arm']==learned}
     counts=defaultdict(int)
     for r in traces:
-        if r['dataset']=='chu' and r['arm']=='T9-A':counts[(r['arm'],str(r['id']))]+=1
+        if r['dataset']=='chu' and r['arm']==learned:counts[(r['arm'],str(r['id']))]+=1
     if dict(counts)!=expected:raise ValueError('Incomplete learned theta traces')
     variance,changes=theta_tables(traces);write_csv(dest/'theta_variance.csv',variance);write_csv(dest/'theta_step_changes.csv',changes)
-    (dest/'report.md').write_text('# T9 single-greedy evaluation\n\nChu270 for each new arm; historical G/L remain their matched subset. See summary.csv (mean/p90/worst), paired_summary.csv (actual paired counts, two-sided unadjusted Wilcoxon), theta_variance.csv, theta_step_changes.csv, gap_identity.csv. Missing M30 historical controls are never imputed. Single seed, no across-seed significance claim.\n',encoding='utf-8')
+    title = 'T9' if learned == 'T9-A' else 'T10'
+    detail = 'gap_identity.csv' if learned == 'T9-A' else 'late_length.csv'
+    (dest/'report.md').write_text(f'# {title} single-greedy evaluation\n\nChu270 for each new arm; historical G/L remain their matched subset. See summary.csv (mean/p90/worst), paired_summary.csv (actual paired counts, two-sided unadjusted Wilcoxon), theta_variance.csv, theta_step_changes.csv, {detail}. Missing M30 historical controls are never imputed. Single seed, no across-seed significance claim.\n',encoding='utf-8')
 
 
 def measurement_report(root):
@@ -96,7 +98,9 @@ def plot_training(run,output):
     from mkp_cert_exec import STATISTICS
     with (run/'train_log.csv').open(encoding='utf-8',newline='') as stream:rows=list(csv.DictReader(stream))
     output.mkdir(parents=True,exist_ok=True);plotted=[]
-    for field in ('validation_gap','R_mean','frac_better','entropy',*STATISTICS):
+    fields = ('validation_gap','R_mean','frac_better','entropy',*STATISTICS)
+    fields += tuple(field for field in ('loss_to_go','late_steps') if rows and field in rows[0])
+    for field in fields:
         points=[(float(r['update']),float(r[field])) for r in rows if r.get(field) not in ('',None) and np.isfinite(float(r[field]))]
         if not points:continue
         figure,ax=plt.subplots(figsize=(6,3.5));ax.plot(*np.asarray(points).T);ax.set(xlabel='Update',ylabel=field,title=run.name);ax.grid(alpha=.2)

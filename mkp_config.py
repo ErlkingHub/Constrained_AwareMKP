@@ -94,6 +94,7 @@ class ModelConfig:
     cert_temperature: float = 0.2
     cert_temperature_min: float = 0.01
     cert_temperature_max: float = 2.0
+    cert_late_horizon: int = 0            # 0 keeps the every-step T9 controller
     embed_dim: int = 128
     num_heads: int = 8
     ff_mult: int = 4
@@ -135,7 +136,7 @@ class ModelConfig:
 # --------------------------------------------------------------------------------------
 @dataclass
 class TrainConfig:
-    signal: str = "theta_pg"             # theta_pg | theta_maxk | item_pg | ppo_gae
+    signal: str = "theta_pg"             # theta_pg | theta_maxk | item_pg | ppo_gae | late_pg | late_cert
     theta_pg_sigma_u: float = 0.05
     theta_pg_sigma_alpha: float = 0.3
     theta_pg_sigma_gamma: float = 0.3

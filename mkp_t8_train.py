@@ -9,6 +9,7 @@ from mkp_config import resolve_path
 from mkp_env import MKPEnv,generate_instances
 from mkp_Model import build_model
 from mkp_artifacts import instance_sha,source_provenance,write_json
+from mkp_late_stage import LATE_SIGNALS, late_loss
 from mkp_reference import milp_reference
 from mkp_v6_config import TrainConfig as V6Recipe
 from mkp_v6_ppo import collect_rollout,PPOUpdate
@@ -18,6 +19,7 @@ import mkp_lp_runtime as lp_runtime
 
 SCHEMA="weak_decoder_t8_v6_v1"
 CERT_SCHEMA="weak_decoder_t9_cert_v1"
+LATE_SCHEMA="weak_decoder_t10_late_v1"
 
 
 def data_tuple(inst):
@@ -35,11 +37,16 @@ class T8Trainer:
         self.cfg,self.device=cfg,device;tc=cfg.train
         from mkp_lp_runtime import set_backend
         set_backend(cfg.device.lp_backend)
-        if cfg.model.executor=="cert" and (tc.signal!="item_pg" or cfg.model.v6_critic):
-            raise ValueError("T9 cert supports item_pg only; no PPO/critic or v6 retraining")
-        if cfg.model.executor not in ("v6","cert") or tc.signal not in ("item_pg","ppo_gae") or cfg.model.v6_critic!=(tc.signal=="ppo_gae"):
+        self.late = tc.signal in LATE_SIGNALS
+        if cfg.model.executor == "cert":
+            if tc.signal not in ("item_pg", *LATE_SIGNALS) or cfg.model.v6_critic:
+                raise ValueError("cert requires item_pg, late_pg or late_cert without a critic")
+            horizon = cfg.model.cert_late_horizon
+            if (self.late and horizon <= 0) or (not self.late and horizon != 0):
+                raise ValueError("Late signals require cert_late_horizon > 0, item_pg requires 0")
+        elif (cfg.model.executor != "v6" or tc.signal not in ("item_pg","ppo_gae")
+              or cfg.model.v6_critic != (tc.signal == "ppo_gae")):
             raise ValueError("T8-A=item_pg/no critic; T8-B=ppo_gae/independent critic")
-        if cfg.model.executor=="cert" and tc.signal!="item_pg":raise ValueError("T9 cert supports item_pg only; no PPO or v6 retraining")
         if tc.resume or tc.init_from:raise ValueError("T8 starts fresh; implicit resume/warm-start is disabled")
         self.model=build_model(cfg).to(device)
         self.optimizer=torch.optim.AdamW(self.model.parameters(),lr=tc.lr,weight_decay=0.)
@@ -73,23 +80,33 @@ class T8Trainer:
             self.model.train();self.optimizer.zero_grad(set_to_none=True)
             aggregate={"loss":0.,"entropy":0.,"sample_reward":0.};center_rewards=[];better=[]
             diagnostic=self.step%tc.log_every==0
+            if self.late:
+                engine = self.model.executor_engine
+                late_start = engine.late_start(inst)
             for start in range(0,b,per_chunk):
                 end=min(start+per_chunk,b)
                 from mkp_env import MKPInstances
                 sub=MKPInstances(inst.p[start:end],inst.r[start:end],inst.c[start:end]);fraction=(end-start)/b
-                out=self.model(MKPEnv(self.cfg.env),sub,num_samples=k,decode="sample")
-                rewards=out["reward"].view(end-start,k);adv=rewards-rewards.mean(1,keepdim=True)
-                if tc.adv_normalize:adv=adv/(adv.std()+1e-8)
-                loss=-(adv.detach()*out["log_likelihood"].view(end-start,k)).mean()-tc.entropy_coef*out["entropy"].mean()
-                if not bool(torch.isfinite(loss)):raise FloatingPointError("Non-finite T8-A loss")
-                (loss*fraction).backward()
+                if self.late:
+                    out = engine.late_rollouts(late_start, start, end, k, "sample")
+                    loss, info = late_loss(out, k, tc.signal, tc.adv_normalize, tc.entropy_coef)
+                else:
+                    out=self.model(MKPEnv(self.cfg.env),sub,num_samples=k,decode="sample")
+                    rewards=out["reward"].view(end-start,k);adv=rewards-rewards.mean(1,keepdim=True)
+                    if tc.adv_normalize:adv=adv/(adv.std()+1e-8)
+                    loss=-(adv.detach()*out["log_likelihood"].view(end-start,k)).mean()-tc.entropy_coef*out["entropy"].mean()
+                    if not bool(torch.isfinite(loss)):raise FloatingPointError("Non-finite T8-A loss")
+                    info = {"entropy": float(out["entropy"].mean().detach()), "sample_reward": float(rewards.mean().detach())}
+                if not self.late or loss.requires_grad:
+                    (loss*fraction).backward()
                 aggregate["loss"]+=float(loss.detach())*fraction
-                aggregate["entropy"]+=float(out["entropy"].mean().detach())*fraction
-                aggregate["sample_reward"]+=float(rewards.mean().detach())*fraction
+                for key, value in info.items():
+                    aggregate[key] = aggregate.get(key, 0.) + value * fraction
                 for key,value in out["theta_statistics"].items():aggregate[key]=aggregate.get(key,0.)+value*fraction
                 if diagnostic:
                     with torch.no_grad():
                         self.model.eval();center=self.model(MKPEnv(self.cfg.env),sub,decode="greedy")["reward"]
+                        rewards = out["reward"].view(end-start,k)
                         center_rewards.extend(center.tolist());better.extend((rewards>center[:,None]).float().mean(1).tolist())
                         self.model.train();self.diagnostic_trajectories+=end-start
             norm=torch.nn.utils.clip_grad_norm_(self.model.parameters(),tc.grad_clip,error_if_nonfinite=True)
@@ -114,7 +131,8 @@ class T8Trainer:
 
     def checkpoint(self,name):
         path=self.checkpoints/name
-        torch.save({"schema":CERT_SCHEMA if self.cfg.model.executor=="cert" else SCHEMA,"config":self.cfg.to_dict(),"executor_config":asdict(self.model.executor_engine.exec_cfg),
+        schema = LATE_SCHEMA if self.late else CERT_SCHEMA if self.cfg.model.executor=="cert" else SCHEMA
+        torch.save({"schema":schema,"config":self.cfg.to_dict(),"executor_config":asdict(self.model.executor_engine.exec_cfg),
             "model":self.model.state_dict(),"optimizer":self.optimizer.state_dict(),"update":self.step,
             "best_validation_gap":self.best,"selection":"fixed synthetic N100 MILP-reference single-greedy mean gap; ties keep earlier",
             "training_data_source":"synthetic_only"},path)
@@ -122,8 +140,10 @@ class T8Trainer:
     def fit(self):
         tc=self.cfg.train
         if self.cfg.model.executor=="cert" and not getattr(self,'gate_provenance',None):
-            raise ValueError('Formal cert training requires scripts/run_t9.py with completed gates and explicit decision')
+            raise ValueError('Formal cert training requires the matching launcher with completed gates and explicit decision')
         if self.run.exists() or self.checkpoints.exists():raise FileExistsError("Preserve existing T8 run/checkpoint")
+        if self.late:
+            self.validation, validation_meta = self.load_validation(cache_only=True)
         self.run.mkdir(parents=True);self.checkpoints.mkdir(parents=True)
         self.cfg.save(str(self.run/"config.json"))
         meta={"schema":"t8_training_v1","status":"running","source":source_provenance(),"config":self.cfg.to_dict(),
@@ -141,15 +161,20 @@ class T8Trainer:
             meta.update(schema='t9_cert_training_v1',gate_provenance=self.gate_provenance,
                 runtime='float64 physical state/LP/cert bases, fp32 heads/scores; state-local LP/basis memo; unchanged cold solver and training recipe; optional execution backend in LP_runtime',
                 boundaries='New cert-only training; no v6/v6c retraining, critic, shaping or continuation ranking. Inference is one greedy trajectory.')
+        if self.late:
+            meta.update(schema='t10_late_training_v1', validation=validation_meta,
+                        validation_every_updates=tc.steps_per_epoch,
+                        boundaries='One greedy trajectory; cached synthetic references for checkpoint selection.',
+                        A_diagnostics='Pre-update switched greedy batch; R_mean and frac_better use profit/root bound.')
+            meta["recipe"].update(signal=tc.signal, horizon=self.cfg.model.cert_late_horizon,
+                baseline=('residual LP bound + leave-one-out mean over K at the same late step'
+                          if tc.signal=='late_cert' else 'shared mean over K'),
+                reward='late-stage profit / mean feasible profit at the switch')
         # Rebase recipe path fields before JSON serialization, no legacy paths.
         meta["recipe"]={k:str(v) if isinstance(v,Path) else v for k,v in meta["recipe"].items()}
         write_json(self.run/"meta.json",meta)
-        gen=torch.Generator().manual_seed(tc.val_seed)
-        for m in tc.val_dims:
-            inst=generate_instances(tc.val_instances,100,m,self.cfg.env.train_tightness,self.cfg.env.weight_max,self.cfg.env.profit_noise,generator=gen)
-            refs=milp_reference(inst,tc.val_milp_time_limit,tc.val_mip_rel_gap,tc.reference_cache)
-            meta["validation"].append({"M":m,"data_sha256":instance_sha(inst),"reference_sha256":refs["sha256"],"proven":int(refs["optimal"].sum())})
-            self.validation.append((inst.to(self.device),torch.tensor(refs["obj"],device=self.device,dtype=torch.float64)))
+        if not self.late:
+            self.validation, meta["validation"] = self.load_validation()
         start_lp=(lp.LP_SOLVE_BATCHES,lp.LP_SOLVE_STATES);start_rank=ranking.CONTINUATION_TRAJECTORIES
         began=time.perf_counter();update_times=[]
         initial=self.validate();self.best=initial
@@ -177,7 +202,7 @@ class T8Trainer:
                     projected=float(np.mean(update_times))*tc.epochs*tc.steps_per_epoch
                     meta["first_epoch_seconds_per_update"]=float(np.mean(update_times));meta["projected_training_hours"]=projected/3600
                     if projected>24*3600:
-                        if tc.signal=="item_pg" and tc.batch_size==64:
+                        if (tc.signal=="item_pg" or self.late) and tc.batch_size==64:
                             tc.batch_size=32;meta["reductions"].append({"after_update":250,"batch_size":32})
                         elif tc.signal=="ppo_gae" and self.recipe.ranking_states==16:
                             self.recipe.ranking_states=8;tc.ranking_states=8;meta["reductions"].append({"after_update":250,"ranking_states":8})
@@ -213,3 +238,17 @@ class T8Trainer:
                 accounting="LP and wall time include initial/periodic validation; exclude MILP-reference setup. GPU_hours is run wall allocation, not kernel-active hours.")
             self.checkpoint("last.pt")
             save_csv(self.run/"train_log.csv",self.rows);write_json(self.run/"meta.json",meta)
+
+    def load_validation(self, *, cache_only=False):
+        tc = self.cfg.train
+        generator = torch.Generator().manual_seed(tc.val_seed)
+        validation, metadata = [], []
+        for m in tc.val_dims:
+            inst = generate_instances(tc.val_instances, 100, m, self.cfg.env.train_tightness,
+                                      self.cfg.env.weight_max, self.cfg.env.profit_noise, generator=generator)
+            args = {"cache_only": True} if cache_only else {}
+            refs = milp_reference(inst, tc.val_milp_time_limit, tc.val_mip_rel_gap, tc.reference_cache, **args)
+            metadata.append(dict(M=m, data_sha256=instance_sha(inst), reference_sha256=refs["sha256"],
+                                 proven=int(refs["optimal"].sum())))
+            validation.append((inst.to(self.device), torch.tensor(refs["obj"], device=self.device, dtype=torch.float64)))
+        return validation, metadata

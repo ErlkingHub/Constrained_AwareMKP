@@ -1,10 +1,11 @@
 """T9 compact controller: five simplex weights plus one temperature, for any N/M."""
+from dataclasses import dataclass
 import math
 import torch
 from torch import nn
 from mkp_cert_exec import CertTheta,CertDecoder,STATISTICS,constant_theta,injected_theta
 from mkp_v6_model import TokenEncoder,executor_config,patch_theta
-from mkp_v6_env import MKPEnv
+from mkp_v6_env import MKPEnv, MKPState
 from mkp_v6_lp import lp_relaxation
 import mkp_v6_lp as lp_module
 
@@ -54,10 +55,20 @@ class CertActor(nn.Module):
         return theta.weights,theta.temperature
 
 
+@dataclass
+class LateStart:
+    state: MKPState
+    root_bound: torch.Tensor
+    collected: torch.Tensor
+    scale: torch.Tensor
+    prefix_steps: torch.Tensor
+    prefix_actions: torch.Tensor
+
+
 class CertPolicy(nn.Module):
     def __init__(self,cfg):
         super().__init__()
-        if cfg.train.signal=='ppo_gae' or cfg.model.v6_critic:raise ValueError('cert supports item_pg only, no PPO/critic')
+        if cfg.train.signal=='ppo_gae' or cfg.model.v6_critic:raise ValueError('cert has no PPO/critic')
         if cfg.model.theta_family!='cert' or cfg.env.feasibility_mode!='hard_mask' or cfg.model.theta_update!='step' or cfg.model.theta_interval!=1:
             raise ValueError('cert requires matching family, hard mask, and every-step theta')
         self.cfg=cfg;self.exec_cfg=executor_config(cfg.model)
@@ -80,24 +91,46 @@ class CertPolicy(nn.Module):
 
     def episode(self,inst,num_samples,decode,override,return_trace,theta_patch=None,prefix_delta=None):
         if theta_patch is not None:raise ValueError('cert uses simplex overrides, not v6 field patches')
+        horizon = self.cfg.model.cert_late_horizon
+        switched = horizon > 0 and override is None
+        if horizon > 0 and prefix_delta is not None:
+            raise ValueError('The late-stage switch cannot use prefix_delta')
+        if switched and decode == 'sample':
+            raise ValueError('Sample switched continuations via late_rollouts')
         if prefix_delta is not None:return prefix_episode(self,inst,decode,prefix_delta,override,None,return_trace,num_samples)
         if decode not in ('greedy','sample') or num_samples<1:raise ValueError('Invalid cert decode')
         p=inst.p.double().repeat_interleave(num_samples,0);w=inst.r.transpose(1,2).double().repeat_interleave(num_samples,0);c=inst.c.double().repeat_interleave(num_samples,0)
         env=MKPEnv(p,w,c);state=env.state;root=lp_relaxation(state,self.exec_cfg);state._root=(root.dual,root.bound)
         logp=p.new_zeros(len(p),dtype=torch.float32);entropy=logp.clone();count=logp.clone()
         total=logp.new_zeros(6);observations=0;sequence=[];trace=[]
+        if switched:
+            tight = torch.zeros_like(state.active)
+            late_steps = torch.zeros_like(tight, dtype=torch.long)
+            prefix_steps = torch.zeros_like(late_steps)
         previous=None
         for step in range(inst.N):
             active=state.active
             if not bool(active.any()):break
             current=lp_relaxation(state,self.exec_cfg)
-            if override is None:policy,theta,_=self.policy(state)
+            if switched:
+                tight |= current.primal.sum(-1) <= horizon
+                controlled = tight & active
+                late_steps += controlled
+                prefix_steps += active & ~tight
+                theta = self.default_theta(state)
+                if bool(controlled.any()):
+                    learned = self.actor(state)
+                    theta = CertTheta(torch.where(tight[:, None], learned.weights, theta.weights),
+                                      torch.where(tight, learned.temperature, theta.temperature))
+                policy = self.decoder(state, theta)
+            elif override is None:policy,theta,_=self.policy(state)
             else:
                 theta=self.default_theta(state) if isinstance(override,str) and override=='fixed' else injected_theta(override,len(p),self.cfg.model.cert_temperature,p.device)
                 policy=self.decoder(state,theta)
             action=policy.choose(decode=='sample')
             logp=logp+policy.log_prob(action)*active;entropy=entropy+policy.entropy()*active;count=count+active
-            with torch.no_grad():total+=(theta.statistics()*active[:,None]).sum(0);observations+=int(active.sum())
+            observed = controlled if switched else active
+            with torch.no_grad():total+=(theta.statistics()*observed[:,None]).sum(0);observations+=int(observed.sum())
             if return_trace:
                 from mkp_cert_basis import cert_basis
                 basis=cert_basis(state,self.exec_cfg);owner=torch.arange(len(p),device=p.device);picked=action.clamp_min(0)
@@ -107,13 +140,93 @@ class CertPolicy(nn.Module):
                     'theta':{'weights':theta.weights.detach().cpu().tolist(),'temperature':theta.temperature.detach().cpu().tolist()},
                     'own_regret':(basis.values[owner,picked,1]*basis.scale*active).cpu().tolist(),
                     'blocked_regret':(basis.values[owner,picked,2]*basis.scale*active).cpu().tolist()})
+                if switched:
+                    trace[-1]['tight'] = tight.cpu().tolist()
                 previous=current.dual_value-p[owner,picked]*active-trace_value(basis,owner,picked,active)
             sequence.append(action);env.step(action)
         if return_trace and trace:trace[-1]['dual_reoptimization_gain']=previous.cpu().tolist()
-        return dict(solution=state.selected,profit=env.objective,reward=(env.objective/root.bound.clamp_min(1e-8)).float(),ub=root.bound,
+        result = dict(solution=state.selected,profit=env.objective,reward=(env.objective/root.bound.clamp_min(1e-8)).float(),ub=root.bound,
             log_likelihood=logp,entropy=entropy/count.clamp_min(1),n_reject=torch.zeros_like(logp),steps=len(sequence),
             sequence=torch.stack(sequence,1) if sequence else torch.empty(len(p),0,device=p.device,dtype=torch.long),
             trace=trace,theta_statistics=dict(zip(STATISTICS,(total/max(1,observations)).tolist())))
+        if switched:
+            result.update(late_steps=late_steps, prefix_steps=prefix_steps)
+        return result
+
+    @torch.no_grad()
+    def late_start(self, inst):
+        horizon = self.cfg.model.cert_late_horizon
+        if horizon <= 0:
+            raise ValueError('late_start requires a positive cert_late_horizon')
+        env = MKPEnv(inst.p.double(), inst.r.transpose(1, 2).double(), inst.c.double())
+        state = env.state
+        root = lp_relaxation(state, self.exec_cfg)
+        state._root = (root.dual, root.bound)
+        remaining = torch.empty_like(state.remaining)
+        selected = torch.empty_like(state.selected)
+        collected = torch.empty_like(root.bound)
+        scale = torch.empty_like(root.scale)
+        tight = torch.zeros_like(state.active)
+        prefix_steps = torch.zeros_like(tight, dtype=torch.long)
+        actions = []
+        for step in range(inst.N + 1):
+            lp = lp_relaxation(state, self.exec_cfg)
+            new = ((lp.primal.sum(-1) <= horizon) | ~state.active) & ~tight
+            remaining[new] = state.remaining[new]
+            selected[new] = state.selected[new]
+            collected[new] = env.objective[new]
+            scale[new] = lp.scale[new]
+            prefix_steps[new] = step
+            tight |= new
+            if bool(tight.all()):
+                break
+            action = self.decoder(state, self.default_theta(state)).choose(False)
+            actions.append(action.masked_fill(tight, -1))
+            env.step(action)
+        start = MKPState(state.profits, state.weights, state.capacities, remaining, selected)
+        start._root = (root.dual, root.bound)
+        prefix_actions = torch.stack(actions, 1) if actions else prefix_steps.new_empty((inst.B, 0))
+        return LateStart(start, root.bound, collected, scale, prefix_steps, prefix_actions)
+
+    def late_rollouts(self, start, lo, hi, num_samples, decode):
+        if decode not in ('greedy', 'sample') or num_samples < 1:
+            raise ValueError('Invalid late rollout')
+        idx = torch.arange(lo, hi, device=start.root_bound.device).repeat_interleave(num_samples)
+        env = MKPEnv.from_state(start.state.index(idx, with_features=False))
+        state = env.state
+        rows = torch.arange(len(idx), device=idx.device)
+        logp, entropy, active_steps, gains, bounds, actions = [], [], [], [], [], []
+        theta_sum = state.profits.new_zeros(6, dtype=torch.float32)
+        while bool((active := state.active).any()):
+            lp = lp_relaxation(state, self.exec_cfg)
+            policy, theta, _ = self.policy(state)
+            action = policy.choose(decode == 'sample')
+            logp.append(policy.log_prob(action) * active)
+            entropy.append(policy.entropy() * active)
+            active_steps.append(active)
+            gains.append(state.profits[rows, action.clamp_min(0)] * active)
+            bounds.append(lp.bound * active)
+            actions.append(action)
+            with torch.no_grad():
+                theta_sum += (theta.statistics() * active[:, None]).sum(0)
+            env.step(action)
+        empty = state.profits.new_empty((0, len(idx)))
+        masks = torch.stack(active_steps) if active_steps else empty.bool()
+        late_actions = torch.stack(actions, 1) if actions else rows.new_empty((len(idx), 0))
+        sequence = torch.cat((start.prefix_actions[idx], late_actions), 1)
+        order = (sequence < 0).long().argsort(dim=1, stable=True)
+        sequence = sequence.gather(1, order)
+        sequence = sequence[:, (sequence >= 0).any(0)]
+        profit = env.objective
+        root_bound = start.root_bound[idx]
+        return dict(log_prob_steps=torch.stack(logp) if logp else empty.float(),
+                    entropy_steps=torch.stack(entropy) if entropy else empty.float(),
+                    active_steps=masks, gain_steps=torch.stack(gains) if gains else empty,
+                    bound_steps=torch.stack(bounds) if bounds else empty,
+                    scale=start.scale[idx], profit=profit, ub=root_bound, solution=state.selected,
+                    reward=(profit / root_bound.clamp_min(1e-8)).float(),
+                    late_steps=masks.sum(0), prefix_steps=start.prefix_steps[idx], sequence=sequence,
+                    theta_statistics=dict(zip(STATISTICS, (theta_sum / masks.sum().clamp_min(1)).tolist())))
 
 
 def trace_value(basis,owners,items,active):

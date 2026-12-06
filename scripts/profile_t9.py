@@ -10,6 +10,7 @@ import torch
 from mkp_artifacts import write_json,sha256_file
 from mkp_env import generate_instances
 from mkp_t8_train import T8Trainer
+from mkp_late_stage import LATE_SIGNALS
 from mkp_Trainer import set_seed
 from scripts.run_t8 import configuration
 from scripts.t9_common import fresh,sync
@@ -32,18 +33,24 @@ def main():
     p.add_argument('--sizes',nargs='+',type=int,default=[50,100,150]);p.add_argument('--dims',nargs='+',type=int,default=[5,10]);p.add_argument('--limit',type=int,default=0)
     p.add_argument('--calibration',help='optional final calibration.json; re-profile after formal gate selection')
     p.add_argument('--lp_backend',choices=('eager','cuda_graph'),default='eager')
+    p.add_argument('--signal', choices=('item_pg', *LATE_SIGNALS), default='item_pg')
+    p.add_argument('--late_horizon', type=int, default=0)
     a=p.parse_args();dest,meta=fresh(a.output,a);device=torch.device(a.device);torch.set_num_threads(2);rows=[]
     meta.update(device=str(device),GPU=torch.cuda.get_device_name(device) if device.type=='cuda' else None,
         torch_version=torch.__version__,cuda_version=torch.version.cuda,
         scope='isolated profiling updates only; no fit, validation selection or formal checkpoint',config=cert_config(a.calibration).to_dict(),
         calibration_sha256=sha256_file(a.calibration) if a.calibration else None)
     meta['config']['device']['lp_backend']=a.lp_backend
+    meta['config']['train']['signal'] = a.signal
+    meta['config']['model']['cert_late_horizon'] = a.late_horizon
     write_json(dest/'meta.json',meta)
     try:
         for batch in a.batches:
             for m in a.dims:
                 for n in a.sizes:
                     set_seed(1234);cfg=cert_config(a.calibration);cfg.train.batch_size=batch;cfg.device.lp_backend=a.lp_backend
+                    cfg.train.signal = a.signal
+                    cfg.model.cert_late_horizon = a.late_horizon
                     trainer=T8Trainer(cfg,device);trainer.step=1 # measure primary update; greedy diagnostics separately estimated below
                     inst=generate_instances(batch,n,m,generator=torch.Generator().manual_seed(910000+n+m)).to(device)
                     for repeat in range(a.repeats):
@@ -51,6 +58,8 @@ def main():
                         row=dict(batch=batch,M=m,N=n,repeat=repeat,seconds=elapsed,trajectories=batch*16)
                         from mkp_lp_runtime import statistics
                         row['lp_backend']=a.lp_backend;row['graph_captures']=statistics().get('captures',0)
+                        if a.signal in LATE_SIGNALS:
+                            row.update(late_steps=stats['late_steps'], prefix_steps=stats['prefix_steps'])
                         rows.append(row);write_csv(dest/'updates.csv',rows)
                         print(json.dumps(row),flush=True)
                     del trainer,inst
