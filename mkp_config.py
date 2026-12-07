@@ -95,6 +95,8 @@ class ModelConfig:
     cert_temperature_min: float = 0.01
     cert_temperature_max: float = 2.0
     cert_late_horizon: int = 0            # 0 keeps the every-step T9 controller
+    cert_tie_break: bool = False
+    cert_tie_band: float = 0.02
     embed_dim: int = 128
     num_heads: int = 8
     ff_mult: int = 4

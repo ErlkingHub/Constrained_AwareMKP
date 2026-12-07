@@ -90,6 +90,9 @@ class T8Trainer:
                 if self.late:
                     out = engine.late_rollouts(late_start, start, end, k, "sample")
                     loss, info = late_loss(out, k, tc.signal, tc.adv_normalize, tc.entropy_coef)
+                    for key in ('tie_override', 'tie_band_size', 'tie_delta'):
+                        if key in out:
+                            info[key] = out[key]
                 else:
                     out=self.model(MKPEnv(self.cfg.env),sub,num_samples=k,decode="sample")
                     rewards=out["reward"].view(end-start,k);adv=rewards-rewards.mean(1,keepdim=True)
@@ -170,6 +173,8 @@ class T8Trainer:
                 baseline=('residual LP bound + leave-one-out mean over K at the same late step'
                           if tc.signal=='late_cert' else 'shared mean over K'),
                 reward='late-stage profit / mean feasible profit at the switch')
+            if self.cfg.model.cert_tie_break:
+                meta["recipe"].update(tie_break=True, tie_band=self.cfg.model.cert_tie_band)
         # Rebase recipe path fields before JSON serialization, no legacy paths.
         meta["recipe"]={k:str(v) if isinstance(v,Path) else v for k,v in meta["recipe"].items()}
         write_json(self.run/"meta.json",meta)

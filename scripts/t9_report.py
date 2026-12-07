@@ -83,6 +83,50 @@ def measurement_report(root):
     (root/'tables.md').write_text('\n'.join(lines),encoding='utf-8')
 
 
+def late_tables(dest, rows, traces, learned):
+    """Summarize learned trajectories by picks remaining, on original reference units."""
+    fields = ('own_regret','blocked_regret','dual_reoptimization_gain')
+    theta_labels = ('pi_sur','pi_reg','pi_blk','pi_fill','pi_pair')
+    buckets = ('0','1-2','3-5','6-10','11+')
+    by_case = {instance_key(r): r for r in rows if r['arm'] == learned}
+    counts = defaultdict(int)
+    loss = defaultdict(lambda: np.zeros(3))
+    theta = defaultdict(list)
+    ties = defaultdict(list)
+    for row in by_case.values():
+        for m in ('all', row['M']):
+            counts[row['dataset'],m] += 1
+    for trace in traces:
+        if trace['arm'] != learned:
+            continue
+        row = by_case[instance_key(trace)]
+        left = row['steps'] - 1 - trace['step']
+        bucket = buckets[0 if left == 0 else 1 if left <= 2 else 2 if left <= 5 else 3 if left <= 10 else 4]
+        for m in ('all', row['M']):
+            key = row['dataset'], m, bucket
+            loss[key] += 100 * np.array([trace[f] for f in fields]) / row['reference']
+            if trace.get('tight'):
+                theta[key].append(trace['theta']['weights'])
+                if 'override' in trace:
+                    ties[key].append([trace['override'], trace['band_size'], trace['delta_pick']])
+    loss_rows, theta_rows, tie_rows = [], [], []
+    for (dataset, m), count in counts.items():
+        for bucket in buckets:
+            key = dataset, m, bucket
+            info = dict(dataset=dataset, M=m, arm=learned, bucket=bucket)
+            values = loss[key] / count
+            loss_rows.append(dict(info, count=count, **dict(zip(fields, values)), total=float(values.sum())))
+            if theta[key]:
+                values = np.mean(theta[key], axis=0)
+                theta_rows.append(dict(info, steps=len(theta[key]), **dict(zip(theta_labels, values))))
+            if ties[key]:
+                override, band_size, delta_pick = np.mean(ties[key], axis=0)
+                tie_rows.append(dict(info, steps=len(ties[key]), override_rate=override,
+                                     mean_band_size=band_size, mean_delta_pick=delta_pick))
+    for name, table in (('late_theta',theta_rows), ('late_loss',loss_rows), ('late_tie',tie_rows)):
+        write_csv(dest/(name+'.csv'), table)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--input',type=Path)
     p.add_argument('--run',type=Path);p.add_argument('--output',type=Path,default=Path('results/t9_training_curves'));a=p.parse_args()
@@ -99,7 +143,8 @@ def plot_training(run,output):
     with (run/'train_log.csv').open(encoding='utf-8',newline='') as stream:rows=list(csv.DictReader(stream))
     output.mkdir(parents=True,exist_ok=True);plotted=[]
     fields = ('validation_gap','R_mean','frac_better','entropy',*STATISTICS)
-    fields += tuple(field for field in ('loss_to_go','late_steps') if rows and field in rows[0])
+    fields += tuple(field for field in ('loss_to_go','late_steps','tie_override','tie_delta')
+                    if rows and field in rows[0])
     for field in fields:
         points=[(float(r['update']),float(r[field])) for r in rows if r.get(field) not in ('',None) and np.isfinite(float(r[field]))]
         if not points:continue

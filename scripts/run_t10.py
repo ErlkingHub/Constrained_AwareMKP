@@ -42,12 +42,14 @@ def main():
     p.add_argument('--accept-void-ceiling',metavar='DECISION_DOC',default='',
                    help='Waive ONLY a failed ceiling_condition, citing the reviewed decision document')
     p.add_argument('--signal', choices=LATE_SIGNALS, required=True)
+    p.add_argument('--tie_break', action='store_true', help='Enable the T11 late-stage preference head')
     a=p.parse_args()
     cfg=cert_config();cfg.device.cuda_device=a.cuda_device;cfg.device.lp_backend=a.lp_backend
     cfg.model.cert_late_horizon = 16
+    cfg.model.cert_tie_break = a.tie_break
     cfg.train.signal = a.signal
     cfg.train.epochs = cfg.train.steps_per_epoch = 50
-    cfg.train.run_name = f't10_{a.signal}_s1234'
+    cfg.train.run_name = f't11_tie_{a.signal}_s1234' if a.tie_break else f't10_{a.signal}_s1234'
     root=Path(resolve_path(a.dictionary));calibration=root/'calibration.json'
     if calibration.exists():
         c=json.loads(calibration.read_text());cfg.model.cert_weights=c['weights'];cfg.model.cert_temperature=c['temperature']

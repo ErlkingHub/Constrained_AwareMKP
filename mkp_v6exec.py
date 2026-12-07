@@ -42,10 +42,11 @@ class CandidatePolicy:
     No dense logits with -inf and no invalid-action rejection loop. Segment
     reductions support different candidate counts and already terminal rows.
     """
-    def __init__(self, owners, items, logits, batch_size, score_terms=None):
+    def __init__(self, owners, items, logits, batch_size, score_terms=None, *, greedy_mask=None):
         self.owners, self.items, self.logits = owners, items, logits
         self.batch_size = batch_size
         self.score_terms = score_terms
+        self.greedy_mask = greedy_mask
         maxima = logits.new_full((batch_size,), -torch.inf)
         maxima = maxima.scatter_reduce(0, owners, logits, reduce="amax", include_self=True)
         centered = logits - maxima[owners]
@@ -57,11 +58,16 @@ class CandidatePolicy:
         if stochastic:
             uniform = torch.rand_like(values).clamp(1e-7, 1 - 1e-7)
             values = values - (-uniform.log()).log()
+        elif self.greedy_mask is not None:
+            values = values.masked_fill(~self.greedy_mask, -torch.inf)
         maxima = values.new_full((self.batch_size,), -torch.inf)
         maxima.scatter_reduce_(0, self.owners, values, reduce="amax", include_self=True)
         # Exact ties use the smallest original item index; empty rows receive -1.
         sentinel = torch.iinfo(torch.long).max
-        chosen = torch.where(values == maxima[self.owners], self.items, sentinel)
+        winners = values == maxima[self.owners]
+        if not stochastic and self.greedy_mask is not None:
+            winners = winners & self.greedy_mask
+        chosen = torch.where(winners, self.items, sentinel)
         result = self.items.new_full((self.batch_size,), sentinel)
         result.scatter_reduce_(0, self.owners, chosen, reduce="amin", include_self=True)
         return torch.where(result == sentinel, -1, result)

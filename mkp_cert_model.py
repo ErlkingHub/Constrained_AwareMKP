@@ -7,6 +7,7 @@ from mkp_cert_exec import CertTheta,CertDecoder,STATISTICS,constant_theta,inject
 from mkp_v6_model import TokenEncoder,executor_config,patch_theta
 from mkp_v6_env import MKPEnv, MKPState
 from mkp_v6_lp import lp_relaxation
+from mkp_v6exec import CandidatePolicy
 import mkp_v6_lp as lp_module
 
 
@@ -33,6 +34,31 @@ def read_head(head,ctx,cfg):
         return CertTheta(raw[:,:5].softmax(-1),cfg.cert_temperature_min+(cfg.cert_temperature_max-cfg.cert_temperature_min)*raw[:,5].sigmoid())
 
 
+class TieBreakHead(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        from mkp_Model import MultiHeadAttention
+        d = cfg.embed_dim
+        self.band_width = cfg.cert_tie_band
+        self.mark = nn.Linear(2, d)
+        self.ln = nn.LayerNorm(d)
+        self.attn = MultiHeadAttention(d, cfg.num_heads)
+        self.out = nn.Sequential(nn.Linear(2*d, d), nn.GELU(), nn.Linear(d, 1))
+        nn.init.zeros_(self.out[-1].weight)
+        nn.init.zeros_(self.out[-1].bias)
+
+    def forward(self, x, ctx, margin, band):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            features = torch.stack(((margin.detach().float()/self.band_width).clamp_max(2.)/2.,
+                                    band.float()), dim=-1)
+            u = x.float() + self.mark(features)
+            keys = band | ~band.any(1, keepdim=True)
+            norm = self.ln(u)
+            u = u + self.attn(norm, norm, keys[:, None, None, :])
+            context = ctx.float()[:, None].expand(-1, u.shape[1], -1)
+            return self.out(torch.cat((u, context), -1)).squeeze(-1)
+
+
 class CertActor(nn.Module):
     def __init__(self,cfg):
         super().__init__()
@@ -40,19 +66,20 @@ class CertActor(nn.Module):
         self.tokens=TokenEncoder(cfg.model,cfg.env);self.controller=StrategyController(cfg.model)
         self.config=cfg;self.exec_cfg=executor_config(cfg.model)
 
-    def forward(self,state):
+    def forward(self,state,tokens=False):
         inputs=self.tokens.inputs(state,self.exec_cfg)
         if self.training and torch.is_grad_enabled() and self.config.model.grad_checkpoint:
             from torch.utils.checkpoint import checkpoint
-            weights,temp=checkpoint(self.core,*inputs,use_reentrant=False)
-        else:weights,temp=self.core(*inputs)
-        return CertTheta(weights,temp)
+            weights,temp,x,ctx=checkpoint(self.core,*inputs,use_reentrant=False)
+        else:weights,temp,x,ctx=self.core(*inputs)
+        theta = CertTheta(weights, temp)
+        return (theta, x, ctx) if tokens else theta
 
     def core(self,xs,ys,edge_s,item_d,res_d,edge_d,glob,available):
         x,y,g=self.tokens.encoder.fuse_dynamic(xs,ys,item_d,res_d,glob)
-        _,_,ctx=self.controller.representation(x,y,g,torch.cat((edge_s,edge_d),-1),available)
+        x,_,ctx=self.controller.representation(x,y,g,torch.cat((edge_s,edge_d),-1),available)
         theta=read_head(self.controller.cert_head,ctx,self.config.model)
-        return theta.weights,theta.temperature
+        return theta.weights,theta.temperature,x,ctx
 
 
 @dataclass
@@ -73,6 +100,12 @@ class CertPolicy(nn.Module):
             raise ValueError('cert requires matching family, hard mask, and every-step theta')
         self.cfg=cfg;self.exec_cfg=executor_config(cfg.model)
         self.actor=CertActor(cfg);self.decoder=CertDecoder(self.exec_cfg)
+        self.tie_enabled = cfg.model.cert_tie_break
+        if self.tie_enabled:
+            if (cfg.model.cert_late_horizon <= 0 or not math.isfinite(cfg.model.cert_tie_band)
+                    or cfg.model.cert_tie_band <= 0):
+                raise ValueError('Tie-break requires a positive late horizon and finite positive band')
+            self.tie = TieBreakHead(cfg.model)
 
     def default_theta(self,state):
         c=self.cfg.model;head=self.actor.controller.cert_head
@@ -83,8 +116,51 @@ class CertPolicy(nn.Module):
         return CertTheta(logits.softmax(-1).expand(len(state.profits),-1),temp.expand(len(state.profits)))
 
     def policy(self,state):
+        if self.cfg.model.cert_tie_break and self.tie_enabled:
+            theta, x, ctx = self.actor(state, tokens=True)
+            return self.assemble(state, theta, x, ctx, state.active), theta, None
         theta=self.actor(state)
         return self.decoder(state,theta),theta,None
+
+    def assemble(self, state, theta, x, ctx, apply):
+        base = self.decoder(state, theta)
+        if not (self.cfg.model.cert_tie_break and self.tie_enabled and bool(apply.any())):
+            return base
+        owners, items, scores = base.owners, base.items, base.score_terms['score']
+        dense = scores.new_full(state.profits.shape, -torch.inf)
+        dense[owners, items] = scores
+        feasible = state.feasible
+        margin = (dense.amax(-1, keepdim=True) - dense).masked_fill(~feasible, 0.)
+        eps = self.cfg.model.cert_tie_band
+        band = feasible & (margin < eps)
+        g = self.tie(x, ctx, margin.detach(), band)
+        contenders = band[owners, items]
+        delta = 0.5 * eps * torch.tanh(g[owners, items]) * apply[owners]
+        with torch.no_grad():
+            original_pick = base.choose(False)
+        # Explicit greedy eligibility also protects the open band at FP32 ties.
+        # Sampling still uses the adjusted softmax over all feasible items.
+        return CandidatePolicy(owners, items, (scores+delta)/theta.temperature[owners], len(state.profits),
+            score_terms={**base.score_terms, 'delta':delta, 'margin':margin[owners, items],
+                         'band':contenders, 'base_pick':original_pick},
+            greedy_mask=contenders | ~apply[owners])
+
+    @torch.no_grad()
+    def tie_step(self, policy, greedy, action):
+        terms = policy.score_terms
+        owners = policy.owners
+        delta = terms['delta'] / (0.5*self.cfg.model.cert_tie_band)
+        band = terms['band']
+        zeros = delta.new_zeros(policy.batch_size)
+        band_size = zeros.scatter_add(0, owners, band.to(delta.dtype))
+        mean_abs = zeros.scatter_add(0, owners, delta.abs()*band) / band_size.clamp_min(1)
+        picked = policy.items == action[owners]
+        delta_pick = zeros.scatter_add(0, owners[picked], delta[picked])
+        return greedy != terms['base_pick'], band_size, mean_abs, delta_pick
+
+    @staticmethod
+    def tie_means(total, count):
+        return dict(zip(('tie_override','tie_band_size','tie_delta'), (total/count).tolist()))
 
     def step_forward(self,state):raise ValueError('cert does not expose PPO/critic forwarding')
     def value(self,state):raise ValueError('cert has no critic')
@@ -107,6 +183,9 @@ class CertPolicy(nn.Module):
             tight = torch.zeros_like(state.active)
             late_steps = torch.zeros_like(tight, dtype=torch.long)
             prefix_steps = torch.zeros_like(late_steps)
+        report_tie = switched and self.tie_enabled and self.cfg.model.cert_tie_break
+        if report_tie:
+            tie_total = logp.new_zeros(3)
         previous=None
         for step in range(inst.N):
             active=state.active
@@ -119,15 +198,24 @@ class CertPolicy(nn.Module):
                 prefix_steps += active & ~tight
                 theta = self.default_theta(state)
                 if bool(controlled.any()):
-                    learned = self.actor(state)
+                    if report_tie:
+                        learned, x, ctx = self.actor(state, tokens=True)
+                    else:
+                        learned = self.actor(state)
                     theta = CertTheta(torch.where(tight[:, None], learned.weights, theta.weights),
                                       torch.where(tight, learned.temperature, theta.temperature))
-                policy = self.decoder(state, theta)
+                    policy = self.assemble(state, theta, x, ctx, controlled) if report_tie else self.decoder(state, theta)
+                else:
+                    policy = self.decoder(state, theta)
             elif override is None:policy,theta,_=self.policy(state)
             else:
                 theta=self.default_theta(state) if isinstance(override,str) and override=='fixed' else injected_theta(override,len(p),self.cfg.model.cert_temperature,p.device)
                 policy=self.decoder(state,theta)
             action=policy.choose(decode=='sample')
+            tie_active = report_tie and 'delta' in policy.score_terms
+            if tie_active:
+                changed, band_size, mean_abs, delta_pick = self.tie_step(policy, action, action)
+                tie_total += (torch.stack((changed, band_size, mean_abs))*controlled).sum(1)
             logp=logp+policy.log_prob(action)*active;entropy=entropy+policy.entropy()*active;count=count+active
             observed = controlled if switched else active
             with torch.no_grad():total+=(theta.statistics()*observed[:,None]).sum(0);observations+=int(observed.sum())
@@ -142,6 +230,10 @@ class CertPolicy(nn.Module):
                     'blocked_regret':(basis.values[owner,picked,2]*basis.scale*active).cpu().tolist()})
                 if switched:
                     trace[-1]['tight'] = tight.cpu().tolist()
+                if tie_active:
+                    trace[-1].update(override=(changed & controlled).tolist(),
+                                     band_size=(band_size * controlled).long().tolist(),
+                                     delta_pick=(delta_pick * controlled).tolist())
                 previous=current.dual_value-p[owner,picked]*active-trace_value(basis,owner,picked,active)
             sequence.append(action);env.step(action)
         if return_trace and trace:trace[-1]['dual_reoptimization_gain']=previous.cpu().tolist()
@@ -151,6 +243,8 @@ class CertPolicy(nn.Module):
             trace=trace,theta_statistics=dict(zip(STATISTICS,(total/max(1,observations)).tolist())))
         if switched:
             result.update(late_steps=late_steps, prefix_steps=prefix_steps)
+        if report_tie:
+            result.update(self.tie_means(tie_total, max(1, observations)))
         return result
 
     @torch.no_grad()
@@ -197,6 +291,9 @@ class CertPolicy(nn.Module):
         rows = torch.arange(len(idx), device=idx.device)
         logp, entropy, active_steps, gains, bounds, actions = [], [], [], [], [], []
         theta_sum = state.profits.new_zeros(6, dtype=torch.float32)
+        report_tie = self.tie_enabled and self.cfg.model.cert_tie_break
+        if report_tie:
+            tie_total = theta_sum.new_zeros(3)
         while bool((active := state.active).any()):
             lp = lp_relaxation(state, self.exec_cfg)
             policy, theta, _ = self.policy(state)
@@ -209,6 +306,10 @@ class CertPolicy(nn.Module):
             actions.append(action)
             with torch.no_grad():
                 theta_sum += (theta.statistics() * active[:, None]).sum(0)
+                if report_tie:
+                    greedy = action if decode == 'greedy' else policy.choose(False)
+                    changed, band_size, mean_abs, _ = self.tie_step(policy, greedy, action)
+                    tie_total += (torch.stack((changed, band_size, mean_abs))*active).sum(1)
             env.step(action)
         empty = state.profits.new_empty((0, len(idx)))
         masks = torch.stack(active_steps) if active_steps else empty.bool()
@@ -219,7 +320,7 @@ class CertPolicy(nn.Module):
         sequence = sequence[:, (sequence >= 0).any(0)]
         profit = env.objective
         root_bound = start.root_bound[idx]
-        return dict(log_prob_steps=torch.stack(logp) if logp else empty.float(),
+        result = dict(log_prob_steps=torch.stack(logp) if logp else empty.float(),
                     entropy_steps=torch.stack(entropy) if entropy else empty.float(),
                     active_steps=masks, gain_steps=torch.stack(gains) if gains else empty,
                     bound_steps=torch.stack(bounds) if bounds else empty,
@@ -227,6 +328,9 @@ class CertPolicy(nn.Module):
                     reward=(profit / root_bound.clamp_min(1e-8)).float(),
                     late_steps=masks.sum(0), prefix_steps=start.prefix_steps[idx], sequence=sequence,
                     theta_statistics=dict(zip(STATISTICS, (theta_sum / masks.sum().clamp_min(1)).tolist())))
+        if report_tie:
+            result.update(self.tie_means(tie_total, masks.sum().clamp_min(1)))
+        return result
 
 
 def trace_value(basis,owners,items,active):

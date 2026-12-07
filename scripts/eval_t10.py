@@ -19,26 +19,31 @@ from scripts.eval_t8 import Timings
 from scripts.profile_t9 import cert_config
 from scripts.t5_report import read_jsonl, write_csv
 from scripts.t9_common import context, fresh, instance_key, outcome, paired, parser, tensors
-from scripts.t9_report import evaluation_report
+from scripts.t9_report import evaluation_report, late_tables
 
 CONTROLS = ('K*', 'T9-A', 'A', 'B', 'L_v6')
 
 
-def historical_rows(path, tag, records, source, calibration):
+def historical_rows(path, tag, records, source, calibration, arm='T9-A'):
     meta = json.loads((path.parent/'meta.json').read_text(encoding='utf-8'))
     if (meta['status'] != 'complete' or meta['smoke_only']
             or meta['arguments']['tag'] != tag or meta['rows_sha256'] != sha256_file(path)
             or meta['reference_rows_sha256'] != sha256_file(source/'rows.jsonl')
             or meta['calibration_sha256'] != sha256_file(calibration)):
-        raise ValueError('Use complete T9 rows with matching tag, reference and calibration')
+        raise ValueError(f'Use complete {arm} rows with matching tag, reference and calibration')
     canonical = {instance_key(r[0]): r[0] for r in records}
-    rows = [r for r in read_jsonl(path) if r['arm'] == 'T9-A' and instance_key(r) in canonical]
+    full = [r for r in read_jsonl(path) if r['arm'] == arm]
+    if (len(full) != 398 or len(set(map(instance_key, full))) != 398
+            or sum(r['dataset'] == 'chu' for r in full) != 270
+            or sum(r['dataset'] == 'synthetic_N100' for r in full) != 128):
+        raise ValueError(f'{arm} must have a full Chu270 and synthetic128 evaluation')
+    rows = [r for r in full if instance_key(r) in canonical]
     if len(rows) != len(canonical) or set(map(instance_key, rows)) != set(canonical):
-        raise ValueError('Incomplete or duplicate T9-A rows')
+        raise ValueError(f'Incomplete or duplicate {arm} rows')
     for row in rows:
         info = canonical[instance_key(row)]
         if any(row[k] != info[k] for k in ('data_sha256', 'reference', 'M', 'N', 'tightness', 'reference_proven')):
-            raise ValueError('T9-A row differs from the frozen evaluation instance/reference')
+            raise ValueError(f'{arm} row differs from the frozen evaluation instance/reference')
     return rows, meta['checkpoint_sha256']
 
 
@@ -75,12 +80,19 @@ def main():
     p.add_argument('--tag', choices=('best', 'last'), default='best')
     p.add_argument('--late_horizon', type=int)
     p.add_argument('--t9_rows', default='results/t9_best_270_fast/rows.jsonl')
+    p.add_argument('--control_rows')
+    p.add_argument('--control_arm')
+    p.add_argument('--no_tie_break', action='store_true')
     p.add_argument('--lp_backend', choices=('eager', 'cuda_graph'), default='eager')
     args = p.parse_args()
     if len(args.arms) != len(set(args.arms)) or args.label in (*CONTROLS, 'D_port', 'G_port'):
         p.error('Use unique arms and a label distinct from the baselines')
     if args.late_horizon is not None and args.late_horizon < 0:
         p.error('Late horizon must be nonnegative')
+    if bool(args.control_rows) != bool(args.control_arm):
+        p.error('Provide both --control_rows and --control_arm')
+    if args.control_arm in (*CONTROLS, 'D_port', 'G_port', args.label):
+        p.error('Control arm must be distinct from the evaluated and builtin arms')
     device = torch.device(args.device)
     torch.set_num_threads(2)
     mkp_lp_runtime.set_backend(args.lp_backend)
@@ -90,12 +102,20 @@ def main():
         raise ValueError('Formal evaluation requires formal calibration')
     historical_path = Path(resolve_path(args.t9_rows))
     t9, historical_checkpoint_sha = historical_rows(historical_path, args.tag, records, root, calibration)
+    controls = CONTROLS
+    if args.control_rows:
+        control_path = Path(resolve_path(args.control_rows))
+        control, _ = historical_rows(control_path, args.tag, records, root, calibration, args.control_arm)
+        baselines += control
+        controls += (args.control_arm,)
     path = Path(resolve_path(args.checkpoint))
     if path.name != args.tag+'.pt':
         raise ValueError('Keep best and last separate')
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
     if checkpoint['schema'] not in (CERT_SCHEMA, LATE_SCHEMA):
         raise ValueError('Requires a T9 or late-stage T10 cert checkpoint')
+    if args.no_tie_break and not checkpoint['config']['model'].get('cert_tie_break', False):
+        raise ValueError('--no_tie_break requires a checkpoint with a tie-break head')
     checkpoint_sha = sha256_file(path)
     if checkpoint['schema'] == CERT_SCHEMA and args.late_horizon == 16 and checkpoint_sha != historical_checkpoint_sha:
         raise ValueError('G1 needs the same T9 checkpoint as the ungated rows')
@@ -104,6 +124,8 @@ def main():
                 calibration_sha256=sha256_file(calibration),
                 t9_rows_sha256=sha256_file(historical_path), checkpoint_sha256=checkpoint_sha,
                 checkpoint_update=checkpoint['update'], models={})
+    if args.control_rows:
+        meta['control_rows_sha256'] = sha256_file(control_path)
     rows, traces = [], []
     try:
         with (dest/'rows.jsonl').open('w', encoding='utf-8') as raw, (dest/'traces.jsonl').open('w', encoding='utf-8') as trace_file:
@@ -117,6 +139,8 @@ def main():
                 model = build_model(cfg)
                 if learned:
                     model.load_state_dict(checkpoint['model'], strict=True)
+                    if args.no_tie_break:
+                        model.executor_engine.tie_enabled = False
                 model = model.to(device).eval()
                 meta['models'][label] = cfg.to_dict()
                 for record in records:
@@ -134,6 +158,7 @@ def main():
                                   time_controller_s=max(0., timing.controller_seconds-timing.controller_lp),
                                   late_steps=int(result['late_steps'][0]) if switched else (result['steps'] if learned else 0),
                                   prefix_steps=int(result['prefix_steps'][0]) if switched else (0 if learned else result['steps']))
+                    row.update({k: result[k] for k in ('tie_override','tie_band_size','tie_delta') if k in result})
                     rows.append(row)
                     raw.write(json.dumps(row)+'\n')
                     for trace in result['trace']:
@@ -143,6 +168,9 @@ def main():
                                 **{n: trace[n][0] for n in ('own_regret','blocked_regret','dual_reoptimization_gain')}}
                         if 'tight' in trace:
                             step['tight'] = trace['tight'][0]
+                        for field in ('override','band_size','delta_pick'):
+                            if field in trace:
+                                step[field] = trace[field][0]
                         traces.append(step)
                         trace_file.write(json.dumps(step)+'\n')
                     raw.flush()
@@ -150,7 +178,8 @@ def main():
                     print(f"T10 {label} {info['dataset']}/{info['id']}: {row['gap_pct']:.4f}%", flush=True)
                 del model
         history = read_jsonl(Path(resolve_path(args.instances_dir))/'attribution/rows.jsonl')
-        evaluation_report(dest, rows, traces, baselines + t9, records, history, learned=args.label, controls=CONTROLS)
+        evaluation_report(dest, rows, traces, baselines + t9, records, history, learned=args.label, controls=controls)
+        late_tables(dest, rows, traces, args.label)
         lengths = late_lengths(rows, args.label)
         write_csv(dest/'late_length.csv', lengths)
         if args.late_horizon == 16 and checkpoint['schema'] == CERT_SCHEMA and lengths:
