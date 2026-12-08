@@ -168,7 +168,7 @@ def main():
                                 **{n: trace[n][0] for n in ('own_regret','blocked_regret','dual_reoptimization_gain')}}
                         if 'tight' in trace:
                             step['tight'] = trace['tight'][0]
-                        for field in ('override','band_size','delta_pick'):
+                        for field in ('override','band_size','delta_pick','margin_pick'):
                             if field in trace:
                                 step[field] = trace[field][0]
                         traces.append(step)

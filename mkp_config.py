@@ -97,6 +97,7 @@ class ModelConfig:
     cert_late_horizon: int = 0            # 0 keeps the every-step T9 controller
     cert_tie_break: bool = False
     cert_tie_band: float = 0.02
+    cert_tie_mode: str = "bounded"
     embed_dim: int = 128
     num_heads: int = 8
     ff_mult: int = 4
@@ -170,6 +171,7 @@ class TrainConfig:
     val_instances: int = 64               # per (N, M) pair
     val_sizes: List[int] = field(default_factory=lambda: [100])
     val_dims: List[int] = field(default_factory=lambda: [5, 10])
+    probe_dims: List[int] = field(default_factory=list)
     val_every: int = 1                    # epochs
 
     log_every: int = 25                   # steps

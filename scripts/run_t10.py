@@ -43,13 +43,26 @@ def main():
                    help='Waive ONLY a failed ceiling_condition, citing the reviewed decision document')
     p.add_argument('--signal', choices=LATE_SIGNALS, required=True)
     p.add_argument('--tie_break', action='store_true', help='Enable the T11 late-stage preference head')
+    p.add_argument('--tie_mode', choices=('bounded','free'), default='bounded')
+    p.add_argument('--train_dims', nargs='+', type=int, default=[5,10])
+    p.add_argument('--probe_dims', nargs='*', type=int, default=[])
     a=p.parse_args()
+    if a.tie_mode == 'free' and not a.tie_break:
+        p.error('--tie_mode free requires --tie_break')
+    if a.train_dims not in ([5,10], [5,10,30]):
+        p.error('--train_dims must be 5 10 or 5 10 30')
     cfg=cert_config();cfg.device.cuda_device=a.cuda_device;cfg.device.lp_backend=a.lp_backend
     cfg.model.cert_late_horizon = 16
     cfg.model.cert_tie_break = a.tie_break
+    cfg.model.cert_tie_mode = a.tie_mode
+    cfg.env.train_dims = a.train_dims
     cfg.train.signal = a.signal
-    cfg.train.epochs = cfg.train.steps_per_epoch = 50
-    cfg.train.run_name = f't11_tie_{a.signal}_s1234' if a.tie_break else f't10_{a.signal}_s1234'
+    cfg.train.probe_dims = a.probe_dims
+    cfg.train.steps_per_epoch = 50
+    cfg.train.epochs = 25 * len(a.train_dims)
+    base = 't12_free' if a.tie_mode == 'free' else ('t11_tie' if a.tie_break else 't10')
+    suffix = '_m30' if a.train_dims == [5,10,30] else ''
+    cfg.train.run_name = f'{base}{suffix}_{a.signal}_s1234'
     root=Path(resolve_path(a.dictionary));calibration=root/'calibration.json'
     if calibration.exists():
         c=json.loads(calibration.read_text());cfg.model.cert_weights=c['weights'];cfg.model.cert_temperature=c['temperature']

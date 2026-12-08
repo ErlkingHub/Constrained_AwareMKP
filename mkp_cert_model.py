@@ -98,6 +98,10 @@ class CertPolicy(nn.Module):
         if cfg.train.signal=='ppo_gae' or cfg.model.v6_critic:raise ValueError('cert has no PPO/critic')
         if cfg.model.theta_family!='cert' or cfg.env.feasibility_mode!='hard_mask' or cfg.model.theta_update!='step' or cfg.model.theta_interval!=1:
             raise ValueError('cert requires matching family, hard mask, and every-step theta')
+        if cfg.model.cert_tie_mode not in ('bounded', 'free'):
+            raise ValueError('cert_tie_mode must be bounded or free')
+        if cfg.model.cert_tie_mode == 'free' and not cfg.model.cert_tie_break:
+            raise ValueError('Free tie mode requires cert_tie_break')
         self.cfg=cfg;self.exec_cfg=executor_config(cfg.model)
         self.actor=CertActor(cfg);self.decoder=CertDecoder(self.exec_cfg)
         self.tie_enabled = cfg.model.cert_tie_break
@@ -135,9 +139,17 @@ class CertPolicy(nn.Module):
         band = feasible & (margin < eps)
         g = self.tie(x, ctx, margin.detach(), band)
         contenders = band[owners, items]
-        delta = 0.5 * eps * torch.tanh(g[owners, items]) * apply[owners]
         with torch.no_grad():
             original_pick = base.choose(False)
+        if self.cfg.model.cert_tie_mode == 'free':
+            keep = contenders | ~apply[owners]
+            lift = g[owners, items] * apply[owners]
+            logits = scores / theta.temperature[owners] + lift
+            return CandidatePolicy(owners[keep], items[keep], logits[keep], len(state.profits),
+                score_terms={'score': scores[keep], 'basis': base.score_terms['basis'][keep],
+                             'delta': lift[keep], 'margin': margin[owners, items][keep],
+                             'band': contenders[keep], 'base_pick': original_pick})
+        delta = 0.5 * eps * torch.tanh(g[owners, items]) * apply[owners]
         # Explicit greedy eligibility also protects the open band at FP32 ties.
         # Sampling still uses the adjusted softmax over all feasible items.
         return CandidatePolicy(owners, items, (scores+delta)/theta.temperature[owners], len(state.profits),
@@ -149,18 +161,25 @@ class CertPolicy(nn.Module):
     def tie_step(self, policy, greedy, action):
         terms = policy.score_terms
         owners = policy.owners
-        delta = terms['delta'] / (0.5*self.cfg.model.cert_tie_band)
+        eps = self.cfg.model.cert_tie_band
+        delta = terms['delta']
         band = terms['band']
         zeros = delta.new_zeros(policy.batch_size)
         band_size = zeros.scatter_add(0, owners, band.to(delta.dtype))
+        if self.cfg.model.cert_tie_mode == 'free':
+            center = zeros.scatter_add(0, owners, delta*band) / band_size.clamp_min(1)
+            delta = delta - center[owners]
+        else:
+            delta = delta / (0.5 * eps)
         mean_abs = zeros.scatter_add(0, owners, delta.abs()*band) / band_size.clamp_min(1)
         picked = policy.items == action[owners]
         delta_pick = zeros.scatter_add(0, owners[picked], delta[picked])
-        return greedy != terms['base_pick'], band_size, mean_abs, delta_pick
+        margin_pick = zeros.scatter_add(0, owners[picked], terms['margin'][picked] / eps)
+        return greedy != terms['base_pick'], band_size, mean_abs, delta_pick, margin_pick
 
     @staticmethod
     def tie_means(total, count):
-        return dict(zip(('tie_override','tie_band_size','tie_delta'), (total/count).tolist()))
+        return dict(zip(('tie_override','tie_band_size','tie_delta','tie_margin'), (total/count).tolist()))
 
     def step_forward(self,state):raise ValueError('cert does not expose PPO/critic forwarding')
     def value(self,state):raise ValueError('cert has no critic')
@@ -185,7 +204,7 @@ class CertPolicy(nn.Module):
             prefix_steps = torch.zeros_like(late_steps)
         report_tie = switched and self.tie_enabled and self.cfg.model.cert_tie_break
         if report_tie:
-            tie_total = logp.new_zeros(3)
+            tie_total = logp.new_zeros(4)
         previous=None
         for step in range(inst.N):
             active=state.active
@@ -214,8 +233,8 @@ class CertPolicy(nn.Module):
             action=policy.choose(decode=='sample')
             tie_active = report_tie and 'delta' in policy.score_terms
             if tie_active:
-                changed, band_size, mean_abs, delta_pick = self.tie_step(policy, action, action)
-                tie_total += (torch.stack((changed, band_size, mean_abs))*controlled).sum(1)
+                changed, band_size, mean_abs, delta_pick, margin_pick = self.tie_step(policy, action, action)
+                tie_total += (torch.stack((changed, band_size, mean_abs, margin_pick))*controlled).sum(1)
             logp=logp+policy.log_prob(action)*active;entropy=entropy+policy.entropy()*active;count=count+active
             observed = controlled if switched else active
             with torch.no_grad():total+=(theta.statistics()*observed[:,None]).sum(0);observations+=int(observed.sum())
@@ -233,7 +252,8 @@ class CertPolicy(nn.Module):
                 if tie_active:
                     trace[-1].update(override=(changed & controlled).tolist(),
                                      band_size=(band_size * controlled).long().tolist(),
-                                     delta_pick=(delta_pick * controlled).tolist())
+                                     delta_pick=(delta_pick * controlled).tolist(),
+                                     margin_pick=(margin_pick * controlled).tolist())
                 previous=current.dual_value-p[owner,picked]*active-trace_value(basis,owner,picked,active)
             sequence.append(action);env.step(action)
         if return_trace and trace:trace[-1]['dual_reoptimization_gain']=previous.cpu().tolist()
@@ -293,7 +313,7 @@ class CertPolicy(nn.Module):
         theta_sum = state.profits.new_zeros(6, dtype=torch.float32)
         report_tie = self.tie_enabled and self.cfg.model.cert_tie_break
         if report_tie:
-            tie_total = theta_sum.new_zeros(3)
+            tie_total = theta_sum.new_zeros(4)
         while bool((active := state.active).any()):
             lp = lp_relaxation(state, self.exec_cfg)
             policy, theta, _ = self.policy(state)
@@ -308,8 +328,8 @@ class CertPolicy(nn.Module):
                 theta_sum += (theta.statistics() * active[:, None]).sum(0)
                 if report_tie:
                     greedy = action if decode == 'greedy' else policy.choose(False)
-                    changed, band_size, mean_abs, _ = self.tie_step(policy, greedy, action)
-                    tie_total += (torch.stack((changed, band_size, mean_abs))*active).sum(1)
+                    changed, band_size, mean_abs, _, margin_pick = self.tie_step(policy, greedy, action)
+                    tie_total += (torch.stack((changed, band_size, mean_abs, margin_pick))*active).sum(1)
             env.step(action)
         empty = state.profits.new_empty((0, len(idx)))
         masks = torch.stack(active_steps) if active_steps else empty.bool()

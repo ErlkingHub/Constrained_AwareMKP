@@ -38,6 +38,9 @@ class T8Trainer:
         from mkp_lp_runtime import set_backend
         set_backend(cfg.device.lp_backend)
         self.late = tc.signal in LATE_SIGNALS
+        if tc.probe_dims and (not self.late or any(m <= 0 for m in tc.probe_dims)
+                              or len(set(tc.probe_dims)) != len(tc.probe_dims)):
+            raise ValueError("Probe dimensions must be distinct positive M values for a late signal")
         if cfg.model.executor == "cert":
             if tc.signal not in ("item_pg", *LATE_SIGNALS) or cfg.model.v6_critic:
                 raise ValueError("cert requires item_pg, late_pg or late_cert without a critic")
@@ -62,6 +65,7 @@ class T8Trainer:
         self.updater=PPOUpdate(self.recipe,device)
         self.step=0;self.primary_trajectories=0;self.diagnostic_trajectories=0;self.ranking_diagnostic_trajectories=0
         self.rows=[];self.validation=[];self.best=float("inf")
+        self.probe_sets={}
         self.run=Path(resolve_path(tc.runs_dir))/tc.run_name;self.checkpoints=Path(resolve_path(tc.ckpt_dir))/tc.run_name
 
     def update(self,inst):
@@ -90,7 +94,7 @@ class T8Trainer:
                 if self.late:
                     out = engine.late_rollouts(late_start, start, end, k, "sample")
                     loss, info = late_loss(out, k, tc.signal, tc.adv_normalize, tc.entropy_coef)
-                    for key in ('tie_override', 'tie_band_size', 'tie_delta'):
+                    for key in ('tie_override', 'tie_band_size', 'tie_delta', 'tie_margin'):
                         if key in out:
                             info[key] = out[key]
                 else:
@@ -131,6 +135,23 @@ class T8Trainer:
                 out=self.model(MKPEnv(self.cfg.env),sub,decode="greedy")
                 values.extend((100*(1-out["profit"]/ref[start:start+8])).tolist())
         return float(np.mean(values))
+
+    @torch.no_grad()
+    def probe(self):
+        if not self.probe_sets:
+            return {}
+        from mkp_env import MKPInstances
+        self.model.eval()
+        results = {}
+        for m, inst in self.probe_sets.items():
+            values = []
+            for start in range(0, inst.B, 8):
+                stop = start + 8
+                sub = MKPInstances(inst.p[start:stop], inst.r[start:stop], inst.c[start:stop])
+                out = self.model(MKPEnv(self.cfg.env), sub, decode="greedy")
+                values.extend((100 * (1 - out["profit"]/out["ub"].clamp_min(1e-8))).tolist())
+            results[f"probe_lp_gap_M{m}"] = float(np.mean(values))
+        return results
 
     def checkpoint(self,name):
         path=self.checkpoints/name
@@ -174,7 +195,16 @@ class T8Trainer:
                           if tc.signal=='late_cert' else 'shared mean over K'),
                 reward='late-stage profit / mean feasible profit at the switch')
             if self.cfg.model.cert_tie_break:
-                meta["recipe"].update(tie_break=True, tie_band=self.cfg.model.cert_tie_band)
+                meta["recipe"].update(tie_break=True, tie_band=self.cfg.model.cert_tie_band,
+                                      tie_mode=self.cfg.model.cert_tie_mode)
+        if tc.probe_dims:
+            meta["probe"] = []
+            for m in tc.probe_dims:
+                generator = torch.Generator().manual_seed(tc.val_seed + 1000 + m)
+                inst = generate_instances(tc.val_instances, 100, m, self.cfg.env.train_tightness,
+                                          self.cfg.env.weight_max, self.cfg.env.profit_noise, generator=generator)
+                meta["probe"].append(dict(M=m, data_sha256=instance_sha(inst)))
+                self.probe_sets[m] = inst.to(self.device)
         # Rebase recipe path fields before JSON serialization, no legacy paths.
         meta["recipe"]={k:str(v) if isinstance(v,Path) else v for k,v in meta["recipe"].items()}
         write_json(self.run/"meta.json",meta)
@@ -183,9 +213,10 @@ class T8Trainer:
         start_lp=(lp.LP_SOLVE_BATCHES,lp.LP_SOLVE_STATES);start_rank=ranking.CONTINUATION_TRAJECTORIES
         began=time.perf_counter();update_times=[]
         initial=self.validate();self.best=initial
-        self.rows.append({"update":0,"validation_gap":initial});self.checkpoint("best.pt")
+        self.rows.append({"update":0,"validation_gap":initial,**self.probe()});self.checkpoint("best.pt")
         self.checkpoint("last.pt")
-        validation_trajectories=len(tc.val_dims)*tc.val_instances
+        validation_batch = (len(tc.val_dims) + len(self.probe_sets)) * tc.val_instances
+        validation_trajectories=validation_batch
         try:
             for i in range(tc.epochs*tc.steps_per_epoch):
                 n=self.cfg.env.train_sizes[int(torch.randint(len(self.cfg.env.train_sizes),(1,),generator=self.generator))]
@@ -201,8 +232,9 @@ class T8Trainer:
                     "ranking_trajectories":ranking.CONTINUATION_TRAJECTORIES-start_rank,
                     "LP_batch_solves":lp.LP_SOLVE_BATCHES-start_lp[0],"LP_state_solves_including_padding":lp.LP_SOLVE_STATES-start_lp[1]}
                 if self.step%tc.steps_per_epoch==0:
-                    row["validation_gap"]=self.validate();validation_trajectories+=len(tc.val_dims)*tc.val_instances
+                    row["validation_gap"]=self.validate();validation_trajectories+=validation_batch
                     if row["validation_gap"]<self.best:self.best=row["validation_gap"];self.checkpoint("best.pt")
+                    row.update(self.probe())
                 if self.step==250:
                     projected=float(np.mean(update_times))*tc.epochs*tc.steps_per_epoch
                     meta["first_epoch_seconds_per_update"]=float(np.mean(update_times));meta["projected_training_hours"]=projected/3600

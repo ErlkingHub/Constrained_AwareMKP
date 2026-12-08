@@ -13,7 +13,7 @@ _BACKEND='eager'
 _CACHE=OrderedDict()
 _DISABLED={}
 _STATS={}
-MAX_GRAPHS=16
+MAX_GRAPHS=32
 
 
 def set_backend(name):
@@ -75,6 +75,10 @@ class _Graph:
 def execute(state,config,eager):
     if _BACKEND=='eager' or not state.profits.is_cuda:
         _increment('eager_calls');return eager(state,config)
+    # The batched M30 linear solve in the experiment's CUDA build is not
+    # capture-safe. Avoid invalidating the stream and reuse the same FP64 solve.
+    if state.remaining.shape[-1]==30 and len(state.profits)>1:
+        _increment('batched_m30_eager_calls');return eager(state,config)
     from mkp_v6_lp import lp_signature
     # Dense permutations (including r.transpose(1,2)) preserve their strides on
     # clone. Unusual sliced/overlapping views keep the reference execution path.

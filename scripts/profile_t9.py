@@ -36,6 +36,7 @@ def main():
     p.add_argument('--signal', choices=('item_pg', *LATE_SIGNALS), default='item_pg')
     p.add_argument('--late_horizon', type=int, default=0)
     p.add_argument('--tie_break', action='store_true')
+    p.add_argument('--tie_mode', choices=('bounded','free'), default='bounded')
     a=p.parse_args();dest,meta=fresh(a.output,a);device=torch.device(a.device);torch.set_num_threads(2);rows=[]
     meta.update(device=str(device),GPU=torch.cuda.get_device_name(device) if device.type=='cuda' else None,
         torch_version=torch.__version__,cuda_version=torch.version.cuda,
@@ -45,6 +46,7 @@ def main():
     meta['config']['train']['signal'] = a.signal
     meta['config']['model']['cert_late_horizon'] = a.late_horizon
     meta['config']['model']['cert_tie_break'] = a.tie_break
+    meta['config']['model']['cert_tie_mode'] = a.tie_mode
     write_json(dest/'meta.json',meta)
     try:
         for batch in a.batches:
@@ -54,6 +56,7 @@ def main():
                     cfg.train.signal = a.signal
                     cfg.model.cert_late_horizon = a.late_horizon
                     cfg.model.cert_tie_break = a.tie_break
+                    cfg.model.cert_tie_mode = a.tie_mode
                     trainer=T8Trainer(cfg,device);trainer.step=1 # measure primary update; greedy diagnostics separately estimated below
                     inst=generate_instances(batch,n,m,generator=torch.Generator().manual_seed(910000+n+m)).to(device)
                     for repeat in range(a.repeats):
@@ -65,7 +68,7 @@ def main():
                             row.update(late_steps=stats['late_steps'], prefix_steps=stats['prefix_steps'])
                         if a.tie_break:
                             row.update(tie_override=stats['tie_override'], tie_band_size=stats['tie_band_size'],
-                                       tie_delta=stats['tie_delta'])
+                                       tie_delta=stats['tie_delta'], tie_margin=stats['tie_margin'])
                         rows.append(row);write_csv(dest/'updates.csv',rows)
                         print(json.dumps(row),flush=True)
                     del trainer,inst

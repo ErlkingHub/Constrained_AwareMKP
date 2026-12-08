@@ -93,6 +93,7 @@ def late_tables(dest, rows, traces, learned):
     loss = defaultdict(lambda: np.zeros(3))
     theta = defaultdict(list)
     ties = defaultdict(list)
+    margins = defaultdict(list)
     for row in by_case.values():
         for m in ('all', row['M']):
             counts[row['dataset'],m] += 1
@@ -109,6 +110,8 @@ def late_tables(dest, rows, traces, learned):
                 theta[key].append(trace['theta']['weights'])
                 if 'override' in trace:
                     ties[key].append([trace['override'], trace['band_size'], trace['delta_pick']])
+                    if 'margin_pick' in trace:
+                        margins[key].append(trace['margin_pick'])
     loss_rows, theta_rows, tie_rows = [], [], []
     for (dataset, m), count in counts.items():
         for bucket in buckets:
@@ -123,6 +126,8 @@ def late_tables(dest, rows, traces, learned):
                 override, band_size, delta_pick = np.mean(ties[key], axis=0)
                 tie_rows.append(dict(info, steps=len(ties[key]), override_rate=override,
                                      mean_band_size=band_size, mean_delta_pick=delta_pick))
+                if margins[key]:
+                    tie_rows[-1]['mean_margin_pick'] = float(np.mean(margins[key]))
     for name, table in (('late_theta',theta_rows), ('late_loss',loss_rows), ('late_tie',tie_rows)):
         write_csv(dest/(name+'.csv'), table)
 
@@ -143,8 +148,10 @@ def plot_training(run,output):
     with (run/'train_log.csv').open(encoding='utf-8',newline='') as stream:rows=list(csv.DictReader(stream))
     output.mkdir(parents=True,exist_ok=True);plotted=[]
     fields = ('validation_gap','R_mean','frac_better','entropy',*STATISTICS)
-    fields += tuple(field for field in ('loss_to_go','late_steps','tie_override','tie_delta')
+    fields += tuple(field for field in ('loss_to_go','late_steps','tie_override','tie_delta','tie_margin')
                     if rows and field in rows[0])
+    if rows:
+        fields += tuple(field for field in rows[0] if field.startswith('probe_lp_gap_M'))
     for field in fields:
         points=[(float(r['update']),float(r[field])) for r in rows if r.get(field) not in ('',None) and np.isfinite(float(r[field]))]
         if not points:continue
